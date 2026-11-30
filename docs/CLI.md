@@ -3,8 +3,8 @@
 `v2ray-plugin` is a SIP003 transport plugin for Shadowsocks. It carries TCP
 streams between a Shadowsocks client and server over WebSocket, QUIC, or
 Hysteria2. It does not provide a SOCKS proxy or Shadowsocks encryption by
-itself. QUIC and Hysteria2 use UDP for the outer transport, but this plugin
-still carries Shadowsocks TCP traffic only.
+itself. QUIC and Hysteria2 can also forward UDP packets when `udp` is enabled
+on both endpoints. WebSocket carries TCP only.
 
 When a Shadowsocks implementation starts the plugin, configure it with
 `--plugin` and `--plugin-opts`. The parent passes endpoint information through
@@ -32,6 +32,7 @@ Shadowsocks server to which it forwards traffic.
 | `-remoteAddr` | `127.0.0.1` | Forwarding destination. In client mode, this is the remote plugin service; in server mode, it is the local Shadowsocks service. |
 | `-remotePort` | `1080` | Port for the forwarding destination. |
 | `-server` | `false` | Run the server role. The default role is client. |
+| `-udp` | `false` | Also forward UDP through native QUIC DATAGRAM frames or the Hysteria2 UDP extension. Enable on both endpoints. Rejected in WebSocket mode. |
 | `-mode` | `websocket` | Transport: `websocket`, `quic`, or `hysteria2`. The name `hy2` is not an alias. |
 | `-tls` | `false` | Enable TLS for WebSocket. QUIC and Hysteria2 enable TLS automatically. |
 | `-host` | `cloudfront.com` | WebSocket `Host` header and TLS server name. Set this to the hostname used by the server certificate. |
@@ -104,6 +105,7 @@ same names use the direct CLI meanings described earlier.
 | Option | Value | Description |
 | --- | --- | --- |
 | `server` | presence | Enable server role. Omit it for the client role. |
+| `udp` | presence | Enable native UDP forwarding in QUIC or Hysteria2 mode on both endpoints. |
 | `mode` | `websocket`, `quic`, `hysteria2` | Select the transport. |
 | `localAddr` | address | Override the `SS_LOCAL_HOST` endpoint. |
 | `localPort` | port | Override the `SS_LOCAL_PORT` endpoint. |
@@ -180,9 +182,85 @@ Set `mode=hysteria2` on both endpoints. TLS is enabled automatically, and the
 transport uses UDP. The optional `password` authenticates this transport; it is
 not the Shadowsocks password. If the server password is empty, transport
 password authentication is disabled. If it is nonempty, clients must use the
-same value. This mode carries Shadowsocks TCP data; it does not add Shadowsocks
-UDP forwarding or make the plugin compatible with ordinary Hysteria2 proxy
+same value. This mode carries Shadowsocks TCP data and, with `udp` on both
+endpoints, UDP packets. It is not compatible with ordinary Hysteria2 proxy
 nodes. `path` and `mux` are ignored.
+
+## UDP forwarding
+
+Enable `-udp` (CLI) or `udp` (plugin options) on both endpoints using
+`mode=quic` or `mode=hysteria2`. The client adds a UDP listener at
+`localAddr:localPort`, alongside its existing TCP listener. The server sends
+these packets to UDP `remoteAddr:remotePort`, alongside TCP forwarding to the
+same endpoint. With SIP003 environment variables, the destination is the
+server's `SS_LOCAL_HOST:SS_LOCAL_PORT` as usual.
+
+QUIC uses native, unreliable DATAGRAM frames, with a separate QUIC connection
+for each local UDP source. TCP continues using QUIC streams. UDP uses ALPN
+`v2ray-plugin-udp/1` and a plugin-specific fragmentation header, so both plugins
+must support this feature. QUIC packets up to 65507 bytes are accepted,
+including empty packets. Fragments carry a 32-bit packet ID, 16-bit fragment
+index and count in network byte order, followed by up to 1000 payload bytes.
+Incomplete reassembly expires after five seconds, with at most eight pending
+packets per session. Missing fragments discard the packet without retransmission.
+
+Hysteria2 uses its native UDP extension with the existing TLS certificate
+verification and optional transport password. The upstream implementation
+uses a 4096-byte message buffer including headers; this plugin accepts payloads
+from 1 to 4000 bytes in this mode. Empty and larger payloads are dropped.
+
+Each client source gets an independent upstream UDP socket so replies return
+to the correct source. Sessions expire after one minute of inactivity. Each
+listener permits up to 256 UDP sessions; overloaded queues drop packets.
+Only the configured server forwarding destination is used, regardless of
+addresses carried in incoming packet headers. WebSocket rejects `udp`.
+
+The Shadowsocks client must send encrypted UDP packets to the plugin's UDP
+listener, and the Shadowsocks server must accept UDP at the forwarding
+destination. TCP-only SIP003 integrations will continue sending only TCP to
+the plugin; adding `udp` alone does not change the parent application's UDP
+routing. This plugin does not provide a SOCKS UDP endpoint itself.
+
+For direct invocation (also configure the matching TCP and UDP endpoints in
+your Shadowsocks applications):
+
+```sh
+# Server: QUIC on UDP 443; local Shadowsocks TCP/UDP service on 8388
+./v2ray-plugin -server -mode=quic -udp \
+  -localAddr=0.0.0.0 -localPort=443 \
+  -remoteAddr=127.0.0.1 -remotePort=8388 \
+  -host=example.com -cert=/etc/ssl/fullchain.pem -key=/etc/ssl/private.key
+
+# Client: accepts local TCP/UDP on 1984
+./v2ray-plugin -mode=quic -udp \
+  -localAddr=127.0.0.1 -localPort=1984 \
+  -remoteAddr=example.com -remotePort=443 -host=example.com
+```
+
+Use `-mode=hysteria2` on both sides for Hysteria2, optionally adding the same
+`-password` on both sides. Existing TCP-only configurations remain unchanged.
+
+### Shadowsocks-libev servers
+
+Shadowsocks-libev's built-in SIP003 launcher does not redirect its UDP relay
+to the plugin's internal forwarding port. Its UDP relay continues listening
+on the public server port, which also conflicts with a QUIC or Hysteria2
+listener. Setting `mode` to `udp_only` does not change this behavior.
+
+For a libev server, run the two processes separately. Configure `ss-server`
+to listen on `127.0.0.1:8388` with `mode: "udp_only"` (or `tcp_and_udp`),
+and remove `plugin` and `plugin_opts` from its configuration. Then run:
+
+```sh
+./v2ray-plugin -server -mode=quic -udp \
+  -localAddr=:: -localPort=443 \
+  -remoteAddr=127.0.0.1 -remotePort=8388 \
+  -host=example.com -cert=/etc/ssl/fullchain.pem -key=/etc/ssl/private.key
+```
+
+Use `-localAddr=0.0.0.0` for an IPv4 listener. The client plugin options
+remain `mode=quic;udp;host=example.com`. Manage both server processes with
+your service manager so both remain running.
 
 ## Common configurations
 

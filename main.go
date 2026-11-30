@@ -58,6 +58,7 @@ var (
 	password         = flag.String("password", "", "Optional Hysteria2 transport password, separate from the Shadowsocks password.")
 	mux              = flag.Uint("mux", 1, "Concurrent multiplexed connections (websocket client mode only).")
 	server           = flag.Bool("server", false, "Run in server mode")
+	udpEnabled       = flag.Bool("udp", false, "Forward UDP using native QUIC datagrams or Hysteria2 UDP (enable on both endpoints).")
 	logLevel         = flag.String("loglevel", "", "loglevel for v2ray: debug, info, warning (default), error, none.")
 	disableAccessLog = flag.Bool("disableAccessLog", false, "Disable V2Ray access logs.")
 	version          = flag.Bool("version", false, "Show current version of v2ray-plugin")
@@ -142,6 +143,9 @@ func parseLocalAddr(localAddr string) []string {
 }
 
 func generateConfig() (*core.Config, error) {
+	if *udpEnabled && *mode != "quic" && *mode != "hysteria2" {
+		return nil, newError("udp is supported only in quic and hysteria2 modes")
+	}
 	lport, err := net.PortFromString(*localPort)
 	if err != nil {
 		return nil, newError("invalid localPort:", *localPort).Base(err)
@@ -192,7 +196,7 @@ func generateConfig() (*core.Config, error) {
 		}
 		*tlsEnabled = true
 	case "hysteria2":
-		transportSettings = &hysteria2.Config{Password: *password}
+		transportSettings = &hysteria2.Config{Password: *password, UseUdpExtension: *udpEnabled}
 		*tlsEnabled = true
 	default:
 		return nil, newError("unsupported mode:", *mode)
@@ -204,6 +208,10 @@ func generateConfig() (*core.Config, error) {
 			ProtocolName: *mode,
 			Settings:     serial.ToTypedMessage(transportSettings),
 		}},
+	}
+	if *udpEnabled {
+		streamConfig.ProtocolName = *mode + "-udp"
+		streamConfig.TransportSettings[0].ProtocolName = streamConfig.ProtocolName
 	}
 	if *fastOpen || *fwmark != 0 {
 		socketConfig := &internet.SocketConfig{}
@@ -366,6 +374,9 @@ func startV2Ray() (core.Server, error) {
 	if _, b := opts.Get("server"); b {
 		*server = true
 	}
+	if _, b := opts.Get("udp"); b {
+		*udpEnabled = true
+	}
 	if c, b := opts.Get("localAddr"); b {
 		if *server {
 			*remoteAddr = c
@@ -422,6 +433,19 @@ func startV2Ray() (core.Server, error) {
 	instance, err := core.New(config)
 	if err != nil {
 		return nil, newError("failed to create v2ray instance").Base(err)
+	}
+	if *udpEnabled && !*server {
+		sender := new(proxyman.SenderConfig)
+		if err := config.Outbound[0].SenderSettings.UnmarshalTo(sender); err != nil {
+			_ = instance.Close()
+			return nil, err
+		}
+		settings, err := internet.ToMemoryStreamConfig(sender.StreamSettings)
+		if err != nil {
+			_ = instance.Close()
+			return nil, err
+		}
+		return newUDPClient(instance, settings), nil
 	}
 	return instance, nil
 }

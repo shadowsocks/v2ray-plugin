@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -176,7 +177,35 @@ func TestQUICTransport(t *testing.T) {
 	testTransport(t, "quic", "", "", "localhost", false, true)
 }
 
-func testTransport(t *testing.T, transport, serverPassword, clientPassword, clientHost string, useEnv, wantSuccess bool) {
+func TestNativeUDPTransport(t *testing.T) {
+	for _, transport := range []string{"quic", "hysteria2"} {
+		for _, useEnv := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/env=%t", transport, useEnv), func(t *testing.T) {
+				testTransport(t, transport, "secret", "secret", "localhost", useEnv, true, true)
+			})
+		}
+	}
+}
+
+func TestNativeUDPRejectsInvalidCredentials(t *testing.T) {
+	t.Run("quic hostname", func(t *testing.T) {
+		testTransport(t, "quic", "", "", "wrong.example", false, false, true)
+	})
+	t.Run("hysteria2 password", func(t *testing.T) {
+		testTransport(t, "hysteria2", "secret", "wrong", "localhost", true, false, true)
+	})
+}
+
+func TestWebSocketRejectsUDP(t *testing.T) {
+	cmd := exec.Command(testBinary, "-mode=websocket", "-udp")
+	cmd.Env = []string{}
+	output, err := cmd.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 23 || !strings.Contains(string(output), "udp is supported only") {
+		t.Fatalf("expected UDP configuration error, got %v: %s", err, output)
+	}
+}
+
+func testTransport(t *testing.T, transport, serverPassword, clientPassword, clientHost string, useEnv, wantSuccess bool, udp ...bool) {
 	t.Helper()
 	certPath, keyPath := testCertificate(t)
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
@@ -202,12 +231,35 @@ func testTransport(t *testing.T, transport, serverPassword, clientPassword, clie
 	}
 	transportPort, clientPort := unusedPort(t, network), unusedPort(t, "tcp")
 	echoPort := fmt.Sprint(echo.Addr().(*net.TCPAddr).Port)
+	udpOption := ""
+	if len(udp) > 0 && udp[0] {
+		udpOption = ";udp"
+		packetEcho, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", echoPort))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = packetEcho.Close() })
+		go func() {
+			buf := make([]byte, 65535)
+			for {
+				n, addr, err := packetEcho.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_, _ = packetEcho.WriteTo(buf[:n], addr)
+			}
+		}()
+	}
 	if useEnv {
-		startPlugin(t, nil, []string{"SS_LOCAL_HOST=127.0.0.1", "SS_LOCAL_PORT=" + echoPort, "SS_REMOTE_HOST=127.0.0.1", "SS_REMOTE_PORT=" + transportPort, "SS_PLUGIN_OPTIONS=server;tls;mode=" + transport + ";host=localhost;cert=" + certPath + ";key=" + keyPath + ";password=" + serverPassword})
-		startPlugin(t, nil, []string{"SS_LOCAL_HOST=127.0.0.1", "SS_LOCAL_PORT=" + clientPort, "SS_REMOTE_HOST=127.0.0.1", "SS_REMOTE_PORT=" + transportPort, "SS_PLUGIN_OPTIONS=tls;mode=" + transport + ";host=" + clientHost + ";cert=" + certPath + ";password=" + clientPassword})
+		startPlugin(t, nil, []string{"SS_LOCAL_HOST=127.0.0.1", "SS_LOCAL_PORT=" + echoPort, "SS_REMOTE_HOST=127.0.0.1", "SS_REMOTE_PORT=" + transportPort, "SS_PLUGIN_OPTIONS=server;tls;mode=" + transport + ";host=localhost;cert=" + certPath + ";key=" + keyPath + ";password=" + serverPassword + udpOption})
+		startPlugin(t, nil, []string{"SS_LOCAL_HOST=127.0.0.1", "SS_LOCAL_PORT=" + clientPort, "SS_REMOTE_HOST=127.0.0.1", "SS_REMOTE_PORT=" + transportPort, "SS_PLUGIN_OPTIONS=tls;mode=" + transport + ";host=" + clientHost + ";cert=" + certPath + ";password=" + clientPassword + udpOption})
 	} else {
 		serverArgs := []string{"-server", "-mode=" + transport, "-localPort=" + transportPort, "-remotePort=" + echoPort, "-host=localhost", "-cert=" + certPath, "-key=" + keyPath}
 		clientArgs := []string{"-mode=" + transport, "-localPort=" + clientPort, "-remotePort=" + transportPort, "-host=" + clientHost, "-cert=" + certPath}
+		if udpOption != "" {
+			serverArgs = append(serverArgs, "-udp")
+			clientArgs = append(clientArgs, "-udp")
+		}
 		if transport == "hysteria2" {
 			if serverPassword != "" {
 				serverArgs = append(serverArgs, "-password="+serverPassword)
@@ -236,6 +288,70 @@ func testTransport(t *testing.T, transport, serverPassword, clientPassword, clie
 	}
 	if !wantSuccess && lastErr == nil {
 		t.Fatal("transport accepted invalid credentials")
+	}
+	if udpOption != "" {
+		if wantSuccess {
+			testUDPRoundTrips(t, addr, transport)
+		} else {
+			conn, err := net.Dial("udp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			if _, err := conn.Write([]byte("must not be forwarded")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Read(make([]byte, 1024)); err == nil {
+				t.Fatal("UDP accepted invalid credentials")
+			}
+		}
+	}
+}
+
+func testUDPRoundTrips(t *testing.T, addr, transport string) {
+	t.Helper()
+	// Keep two sources alive together and queue packets of different sizes.
+	// Check boundaries, fragmentation, binary content, and source isolation.
+	var conns []net.Conn
+	for source := 0; source < 2; source++ {
+		conn, err := net.Dial("udp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+		defer conn.Close()
+	}
+	for _, size := range []int{0, 1, 512, 1000, 1500, 4000, 8192, maxUDPPayload} {
+		if transport == "hysteria2" && (size == 0 || size > maxHyUDPPayload) {
+			// These packets must be dropped while keeping the association usable.
+			for _, conn := range conns {
+				if _, err := conn.Write(make([]byte, size)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			continue
+		}
+		for source, conn := range conns {
+			payload := bytes.Repeat([]byte{byte(source + 1)}, size)
+			if _, err := conn.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for source, conn := range conns {
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			reply := make([]byte, 65535)
+			n, err := conn.Read(reply)
+			if err != nil {
+				t.Fatalf("UDP size %d source %d: %v", size, source, err)
+			}
+			if !bytes.Equal(reply[:n], bytes.Repeat([]byte{byte(source + 1)}, size)) {
+				t.Fatalf("UDP size %d source %d: unexpected %d-byte reply", size, source, n)
+			}
+		}
+	}
+	if err := echoThroughPlugin(t, addr); err != nil {
+		t.Fatalf("TCP alongside UDP: %v", err)
 	}
 }
 
