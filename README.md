@@ -94,8 +94,8 @@ certificate using the client `cert` option. No certificate verification bypass
 option is provided.
 
 Allow inbound **UDP** on the server's transport port (443 in this example).
-The local plugin connection still uses TCP; this mode does not forward
-Shadowsocks UDP traffic or expose the Hysteria2 UDP extension. The WebSocket
+The local plugin connection uses TCP by default. Add `udp` on both endpoints
+to also forward UDP using the Hysteria2 UDP extension. The WebSocket
 `mux` and `path` options are ignored. Congestion control uses upstream defaults;
 there are no bandwidth or congestion algorithm options.
 
@@ -103,6 +103,22 @@ The same options are available as command-line flags, for example
 `-mode=hysteria2 -password=transport-secret -host=mydomain.me`.
 See the [upstream Hysteria2 transport documentation](https://www.v2fly.org/config/transport/hy2.html)
 for the distinction between transport and proxy modes.
+
+### UDP forwarding
+
+QUIC and Hysteria2 support optional native UDP forwarding. Add `udp` to both
+plugins' options (for example `server;mode=quic;udp;host=mydomain.me` and
+`mode=quic;udp;host=mydomain.me`), or pass `-udp` when running them directly.
+The client listens for TCP and UDP on the same local address and port; the
+server forwards each to the corresponding TCP or UDP Shadowsocks endpoint.
+WebSocket does not support `udp`.
+
+QUIC uses DATAGRAM frames, with fragmentation for large packets; UDP is not
+carried in reliable streams or Mux. Hysteria2 uses its native UDP extension.
+Both endpoints need this version of the plugin. The Shadowsocks application
+must actually send its encrypted UDP packets to the plugin's local UDP port;
+enabling ordinary TCP-only SIP003 integration does not automatically do this.
+See [UDP forwarding](docs/CLI.md#udp-forwarding) for limits and direct examples.
 
 ### Issue a cert for TLS, QUIC, and Hysteria2
 
